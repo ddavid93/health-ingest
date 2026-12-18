@@ -23,6 +23,10 @@ All endpoints except `/health` require `Authorization: Bearer $HEALTH_INGEST_TOK
 | GET | `/metrics` | Metric names with count and first/last timestamp |
 | GET | `/samples?metric=&since=&until=&limit=` or `?since_id=N` | Samples. `since_id` is an id cursor (picks up late data with old timestamps); otherwise filter by `start` window (default last 7 days) |
 | GET | `/raw?since_id=&limit=` | Every payload received verbatim (metrics, workouts, symptoms…) |
+| POST | `/upload?name=export.zip` | Raw file upload (the Apple Health export zip), streamed to disk; returns its id |
+| GET | `/uploads?since_id=` | List uploads (id, name, size) |
+| GET | `/upload/<id>` | Download an uploaded file |
+| DELETE | `/upload/<id>` | Remove an upload |
 | GET | `/summary?days=7` | Per metric: count, avg, sum, min, max, last value |
 
 Sample shape:

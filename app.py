@@ -21,6 +21,8 @@ TOKEN = os.environ.get("HEALTH_INGEST_TOKEN", "")
 PORT = int(os.environ.get("PORT", "8790"))
 DB_PATH = os.environ.get("DB_PATH", "/data/health.db")
 MAX_BODY = 16 * 1024 * 1024
+MAX_UPLOAD = 800 * 1024 * 1024
+UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/uploads")
 # Metrics whose values are whole counts: a single separator with 3 digits is a thousands sep
 INTEGER_METRICS = {"step_count", "steps", "active_calories", "exercise_minutes"}
 
@@ -44,6 +46,15 @@ _conn.execute(
 _conn.execute(
     """CREATE UNIQUE INDEX IF NOT EXISTS ux_samples
        ON samples (metric, start_ts, end_ts, value, source)"""
+)
+_conn.execute(
+    """CREATE TABLE IF NOT EXISTS uploads (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        received_at REAL NOT NULL,
+        name TEXT,
+        size INTEGER,
+        path TEXT
+    )"""
 )
 _conn.execute(
     """CREATE TABLE IF NOT EXISTS raw (
@@ -359,6 +370,43 @@ class Handler(BaseHTTPRequestHandler):
                     "last_id": rows[-1][0] if rows else int((since_id or ["0"])[0]),
                 },
             )
+        if u.path == "/uploads":
+            since_id = int((q.get("since_id") or ["0"])[0])
+            with _lock:
+                rows = _conn.execute(
+                    "SELECT id, received_at, name, size FROM uploads WHERE id > ? ORDER BY id ASC",
+                    (since_id,),
+                ).fetchall()
+            return self._send(
+                200,
+                {
+                    "uploads": [
+                        {"id": r[0], "received_at": r[1], "name": r[2], "size": r[3]} for r in rows
+                    ],
+                    "last_id": rows[-1][0] if rows else since_id,
+                },
+            )
+        if u.path.startswith("/upload/"):
+            try:
+                uid = int(u.path.rsplit("/", 1)[1])
+            except ValueError:
+                return self._send(400, {"error": "bad upload id"})
+            with _lock:
+                row = _conn.execute("SELECT path, name, size FROM uploads WHERE id = ?", (uid,)).fetchone()
+            if not row or not os.path.exists(row[0]):
+                return self._send(404, {"error": "not found"})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % (row[1] or "upload.zip"))
+            self.send_header("Content-Length", str(os.path.getsize(row[0])))
+            self.end_headers()
+            with open(row[0], "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            return
         if u.path == "/raw":
             since_id = int((q.get("since_id") or ["0"])[0])
             limit = min(int((q.get("limit") or ["20"])[0]), 100)
@@ -415,6 +463,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/upload":
+            return self._upload(u)
         if u.path != "/ingest":
             return self._send(404, {"error": "not found"})
         if not self._authorized():
@@ -437,6 +487,58 @@ class Handler(BaseHTTPRequestHandler):
         items = normalize(payload)
         inserted = insert_items(items)
         return self._send(200, {"ok": True, "received": len(items), "inserted": inserted, "kind": kind})
+
+
+    def do_DELETE(self):
+        u = urlparse(self.path)
+        if not self._authorized():
+            return self._send(401, {"error": "unauthorized"})
+        if u.path.startswith("/upload/"):
+            try:
+                uid = int(u.path.rsplit("/", 1)[1])
+            except ValueError:
+                return self._send(400, {"error": "bad upload id"})
+            with _lock:
+                row = _conn.execute("SELECT path FROM uploads WHERE id = ?", (uid,)).fetchone()
+                _conn.execute("DELETE FROM uploads WHERE id = ?", (uid,))
+                _conn.commit()
+            if row and os.path.exists(row[0]):
+                os.remove(row[0])
+            return self._send(200, {"ok": True, "deleted": uid})
+        return self._send(404, {"error": "not found"})
+
+    def _upload(self, u):
+        """Raw file upload (e.g. the Apple Health export zip). Streams to disk."""
+        if not self._authorized():
+            return self._send(401, {"error": "unauthorized"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return self._send(411, {"error": "content-length required"})
+        if length > MAX_UPLOAD:
+            return self._send(413, {"error": "file too large"})
+        q = parse_qs(u.query)
+        name = (q.get("name") or ["upload.zip"])[0].replace("/", "_")[:120]
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        dest = os.path.join(UPLOAD_DIR, "%d-%s" % (int(time.time()), name))
+        left = length
+        with open(dest, "wb") as fh:
+            while left > 0:
+                chunk = self.rfile.read(min(1024 * 1024, left))
+                if not chunk:
+                    break
+                fh.write(chunk)
+                left -= len(chunk)
+        if left:
+            os.remove(dest)
+            return self._send(400, {"error": "incomplete body"})
+        with _lock:
+            cur = _conn.execute(
+                "INSERT INTO uploads (received_at, name, size, path) VALUES (?,?,?,?)",
+                (time.time(), name, length, dest),
+            )
+            _conn.commit()
+            uid = cur.lastrowid
+        return self._send(200, {"ok": True, "id": uid, "name": name, "size": length})
 
 
 if __name__ == "__main__":
