@@ -17,6 +17,8 @@ TOKEN = os.environ.get("HEALTH_INGEST_TOKEN", "")
 PORT = int(os.environ.get("PORT", "8790"))
 DB_PATH = os.environ.get("DB_PATH", "/data/health.db")
 MAX_BODY = 8 * 1024 * 1024
+# Metrics whose values are whole counts: a single separator with 3 digits is a thousands sep
+INTEGER_METRICS = {"step_count", "steps", "active_calories", "exercise_minutes"}
 
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 _lock = threading.Lock()
@@ -110,6 +112,43 @@ def normalize(payload):
     return []
 
 
+def to_number(value, metric=None):
+    """Coerce a value to float. Handles localized strings: '8.123', '8,123', '8.123,4', '8123.4'."""
+    if value is None or isinstance(value, bool):
+        return None, None
+    if isinstance(value, (int, float)):
+        return float(value), None
+    s = str(value).strip()
+    if not s:
+        return None, None
+    # drop unit suffixes and spaces
+    cleaned = "".join(ch for ch in s if ch.isdigit() or ch in ".,-+")
+    if not cleaned:
+        return None, s
+    thousands = metric in INTEGER_METRICS
+    if "," in cleaned and "." in cleaned:
+        # whichever comes last is the decimal separator
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif cleaned.count(",") == 1:
+        head, tail = cleaned.split(",")
+        cleaned = cleaned.replace(",", "" if (thousands and len(tail) == 3) else ".")
+    elif cleaned.count(",") > 1:
+        cleaned = cleaned.replace(",", "")
+    elif cleaned.count(".") == 1:
+        head, tail = cleaned.split(".")
+        if thousands and len(tail) == 3:
+            cleaned = cleaned.replace(".", "")
+    elif cleaned.count(".") > 1:
+        cleaned = cleaned.replace(".", "")
+    try:
+        return float(cleaned), None
+    except ValueError:
+        return None, s
+
+
 def insert_items(items):
     now = time.time()
     inserted = 0
@@ -123,12 +162,9 @@ def insert_items(items):
             value = it.get("value")
             if value is None:
                 value = it.get("qty", it.get("Avg"))
-            value_text = None
-            try:
-                value = float(value)
-            except (TypeError, ValueError):
-                value_text = None if value is None else str(value)
-                value = None
+            num, txt = to_number(value, str(metric))
+            value_text = txt
+            value = num
             start = to_epoch(it.get("start") or it.get("date") or it.get("startDate"))
             end = to_epoch(it.get("end") or it.get("endDate"))
             if end is None:
