@@ -21,7 +21,8 @@ All endpoints except `/health` require `Authorization: Bearer $HEALTH_INGEST_TOK
 | GET | `/health` | `{"ok":true,"samples":N}` — no auth, for container healthchecks |
 | POST | `/ingest` | Store samples. Accepts `{"items":[…]}`, a bare array, a single item, a flat map `{"step_count":8123}`, or Health Auto Export v2 (`{"data":{"metrics":[…]}}`) |
 | GET | `/metrics` | Metric names with count and first/last timestamp |
-| GET | `/samples?metric=&since=&until=&limit=` | Raw samples (default: last 7 days, limit 1000) |
+| GET | `/samples?metric=&since=&until=&limit=` or `?since_id=N` | Samples. `since_id` is an id cursor (picks up late data with old timestamps); otherwise filter by `start` window (default last 7 days) |
+| GET | `/raw?since_id=&limit=` | Every payload received verbatim (metrics, workouts, symptoms…) |
 | GET | `/summary?days=7` | Per metric: count, avg, sum, min, max, last value |
 
 Sample shape:

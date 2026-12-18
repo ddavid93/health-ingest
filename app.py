@@ -174,7 +174,7 @@ def from_hae(payload):
             {
                 "metric": "workout",
                 "value": (float(dur) / 60.0) if isinstance(dur, (int, float)) else None,
-                "value_text": w.get("name"),
+                "text": w.get("name"),
                 "unit": "min",
                 "start": w.get("start"),
                 "end": w.get("end"),
@@ -224,6 +224,8 @@ def insert_items(items):
             num, txt = to_number(raw_value, str(metric))
             if txt is None and isinstance(raw_value, str):
                 txt = raw_value
+            if txt is None:
+                txt = it.get("text")
             value, value_text = num, txt
             start = to_epoch(it.get("start") or it.get("date") or it.get("startDate"))
             end = to_epoch(it.get("end") or it.get("endDate"))
