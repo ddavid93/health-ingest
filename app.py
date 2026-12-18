@@ -303,22 +303,30 @@ class Handler(BaseHTTPRequestHandler):
             metric = (q.get("metric") or [None])[0]
             since = to_epoch((q.get("since") or [None])[0])
             until = to_epoch((q.get("until") or [None])[0])
-            if since is None and not q.get("since"):
-                since = time.time() - 7 * 86400
+            since_id = q.get("since_id")
             limit = min(int((q.get("limit") or ["1000"])[0]), 5000)
-            sql = "SELECT metric, value, value_text, unit, start_ts, end_ts, source FROM samples WHERE 1=1"
+            sql = "SELECT id, metric, value, value_text, unit, start_ts, end_ts, source FROM samples WHERE 1=1"
             args = []
             if metric:
                 sql += " AND metric = ?"
                 args.append(metric)
-            if since is not None:
-                sql += " AND start_ts >= ?"
-                args.append(since)
-            if until is not None:
-                sql += " AND start_ts <= ?"
-                args.append(until)
-            sql += " ORDER BY start_ts ASC LIMIT ?"
-            args.append(limit)
+            if since_id:
+                # id cursor: picks up rows that arrive late with older timestamps
+                sql += " AND id > ?"
+                args.append(int(since_id[0]))
+                sql += " ORDER BY id ASC LIMIT ?"
+                args.append(limit)
+            else:
+                if since is None and not q.get("since"):
+                    since = time.time() - 7 * 86400
+                if since is not None:
+                    sql += " AND start_ts >= ?"
+                    args.append(since)
+                if until is not None:
+                    sql += " AND start_ts <= ?"
+                    args.append(until)
+                sql += " ORDER BY start_ts ASC LIMIT ?"
+                args.append(limit)
             with _lock:
                 rows = _conn.execute(sql, args).fetchall()
             return self._send(
@@ -326,16 +334,18 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "samples": [
                         {
-                            "metric": r[0],
-                            "value": r[1] if r[1] is not None else r[2],
-                            "text": r[2],
-                            "unit": r[3],
-                            "start": r[4],
-                            "end": r[5],
-                            "source": r[6],
+                            "id": r[0],
+                            "metric": r[1],
+                            "value": r[2] if r[2] is not None else r[3],
+                            "text": r[3],
+                            "unit": r[4],
+                            "start": r[5],
+                            "end": r[6],
+                            "source": r[7],
                         }
                         for r in rows
-                    ]
+                    ],
+                    "last_id": rows[-1][0] if rows else int((since_id or ["0"])[0]),
                 },
             )
         if u.path == "/raw":
