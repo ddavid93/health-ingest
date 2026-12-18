@@ -53,7 +53,16 @@ _conn.execute(
         body TEXT NOT NULL
     )"""
 )
+_conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
 _conn.commit()
+_meta = dict(_conn.execute("SELECT k, v FROM meta").fetchall())
+if "boot" not in _meta:
+    import uuid
+
+    _meta["boot"] = uuid.uuid4().hex
+    _conn.execute("INSERT INTO meta (k, v) VALUES ('boot', ?)", (_meta["boot"],))
+    _conn.commit()
+BOOT = _meta["boot"]
 
 
 def to_epoch(value):
@@ -282,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
             with _lock:
                 n = _conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
                 nr = _conn.execute("SELECT COUNT(*) FROM raw").fetchone()[0]
-            return self._send(200, {"ok": True, "samples": n, "raw": nr})
+            return self._send(200, {"ok": True, "samples": n, "raw": nr, "boot": BOOT})
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
         q = parse_qs(u.query)
