@@ -96,6 +96,17 @@ def normalize(payload):
             return out
     if "metric" in payload or "name" in payload:
         return [payload]
+    if isinstance(payload.get("metrics"), dict):
+        return [
+            {"metric": k, "value": v, "start": payload.get("start"), "source": payload.get("source", "shortcut")}
+            for k, v in payload["metrics"].items()
+        ]
+    if payload and all(isinstance(v, (int, float, str)) and not isinstance(v, bool) for v in payload.values()):
+        # flat map: {"step_count": 8123, "resting_heart_rate": 62}
+        return [
+            {"metric": k, "value": v, "source": "shortcut"}
+            for k, v in payload.items()
+        ]
     return []
 
 
