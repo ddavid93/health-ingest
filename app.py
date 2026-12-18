@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""health-ingest: minimal self-hosted endpoint that receives health samples
-from iOS Shortcuts (POST /ingest, Bearer token) and serves them back for
-Hermes (GET /samples, /summary, /metrics). Standard library only."""
+"""health-ingest: minimal self-hosted endpoint that receives health data from
+Health Auto Export / iOS Shortcuts (POST /ingest, Bearer token) and serves it
+back for Hermes. Standard library only.
+
+Every payload is stored verbatim (table raw) and normalized into samples, so a
+metric shape we don't parse yet is still kept.
+"""
 
 import hmac
 import json
@@ -16,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 TOKEN = os.environ.get("HEALTH_INGEST_TOKEN", "")
 PORT = int(os.environ.get("PORT", "8790"))
 DB_PATH = os.environ.get("DB_PATH", "/data/health.db")
-MAX_BODY = 8 * 1024 * 1024
+MAX_BODY = 16 * 1024 * 1024
 # Metrics whose values are whole counts: a single separator with 3 digits is a thousands sep
 INTEGER_METRICS = {"step_count", "steps", "active_calories", "exercise_minutes"}
 
@@ -41,11 +45,19 @@ _conn.execute(
     """CREATE UNIQUE INDEX IF NOT EXISTS ux_samples
        ON samples (metric, start_ts, end_ts, value, source)"""
 )
+_conn.execute(
+    """CREATE TABLE IF NOT EXISTS raw (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        received_at REAL NOT NULL,
+        kind TEXT,
+        body TEXT NOT NULL
+    )"""
+)
 _conn.commit()
 
 
 def to_epoch(value):
-    """Accept ISO-8601 (with offset or Z), epoch seconds/ms, or a numeric string."""
+    """Accept ISO-8601, 'yyyy-MM-dd HH:mm:ss Z', epoch seconds/ms, or a numeric string."""
     if value is None or value == "":
         return None
     if isinstance(value, bool):
@@ -62,54 +74,16 @@ def to_epoch(value):
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
     except ValueError:
-        try:
-            v = float(s)
-            return v / 1000.0 if v > 1e11 else v
-        except ValueError:
-            return None
-
-
-def normalize(payload):
-    """Accept a list, a single item, {'items': [...]}, or Health Auto Export v2."""
-    if isinstance(payload, list):
-        return payload
-    if not isinstance(payload, dict):
-        return []
-    if isinstance(payload.get("items"), list):
-        return payload["items"]
-    data = payload.get("data")
-    if isinstance(data, dict) and isinstance(data.get("metrics"), list):
-        out = []
-        for m in data["metrics"]:
-            name = m.get("name") or m.get("metric")
-            unit = m.get("units") or m.get("unit")
-            for p in m.get("data") or []:
-                out.append(
-                    {
-                        "metric": name,
-                        "value": p.get("qty", p.get("Avg", p.get("value"))),
-                        "unit": unit,
-                        "start": p.get("date") or p.get("start"),
-                        "end": p.get("end") or p.get("date"),
-                        "source": p.get("source", "Health Auto Export"),
-                    }
-                )
-        if out:
-            return out
-    if "metric" in payload or "name" in payload:
-        return [payload]
-    if isinstance(payload.get("metrics"), dict):
-        return [
-            {"metric": k, "value": v, "start": payload.get("start"), "source": payload.get("source", "shortcut")}
-            for k, v in payload["metrics"].items()
-        ]
-    if payload and all(isinstance(v, (int, float, str)) and not isinstance(v, bool) for v in payload.values()):
-        # flat map: {"step_count": 8123, "resting_heart_rate": 62}
-        return [
-            {"metric": k, "value": v, "source": "shortcut"}
-            for k, v in payload.items()
-        ]
-    return []
+        pass
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except ValueError:
+        pass
+    try:
+        v = float(s)
+        return v / 1000.0 if v > 1e11 else v
+    except ValueError:
+        return None
 
 
 def to_number(value, metric=None):
@@ -121,24 +95,22 @@ def to_number(value, metric=None):
     s = str(value).strip()
     if not s:
         return None, None
-    # drop unit suffixes and spaces
     cleaned = "".join(ch for ch in s if ch.isdigit() or ch in ".,-+")
     if not cleaned:
         return None, s
     thousands = metric in INTEGER_METRICS
     if "," in cleaned and "." in cleaned:
-        # whichever comes last is the decimal separator
         if cleaned.rfind(",") > cleaned.rfind("."):
             cleaned = cleaned.replace(".", "").replace(",", ".")
         else:
             cleaned = cleaned.replace(",", "")
     elif cleaned.count(",") == 1:
-        head, tail = cleaned.split(",")
+        _, tail = cleaned.split(",")
         cleaned = cleaned.replace(",", "" if (thousands and len(tail) == 3) else ".")
     elif cleaned.count(",") > 1:
         cleaned = cleaned.replace(",", "")
     elif cleaned.count(".") == 1:
-        head, tail = cleaned.split(".")
+        _, tail = cleaned.split(".")
         if thousands and len(tail) == 3:
             cleaned = cleaned.replace(".", "")
     elif cleaned.count(".") > 1:
@@ -147,6 +119,93 @@ def to_number(value, metric=None):
         return float(cleaned), None
     except ValueError:
         return None, s
+
+
+def from_hae(payload):
+    """Health Auto Export JSON: {'data': {'metrics': [...], 'workouts': [...]}}."""
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return []
+    out = []
+    for m in data.get("metrics") or []:
+        if not isinstance(m, dict):
+            continue
+        name = m.get("name") or m.get("metric")
+        unit = m.get("units") or m.get("unit")
+        for p in m.get("data") or []:
+            if not isinstance(p, dict):
+                continue
+            base = {
+                "unit": unit,
+                "start": p.get("date") or p.get("start") or p.get("startDate"),
+                "end": p.get("end") or p.get("endDate") or p.get("sleepEnd"),
+                "source": p.get("source"),
+            }
+            if "systolic" in p or "diastolic" in p:
+                for key in ("systolic", "diastolic"):
+                    if p.get(key) is not None:
+                        out.append(dict(base, metric="blood_pressure_" + key, value=p[key]))
+                continue
+            if p.get("qty") is not None:
+                out.append(dict(base, metric=name, value=p["qty"]))
+            elif p.get("Avg") is not None:
+                out.append(dict(base, metric=name, value=p["Avg"]))
+            elif p.get("totalSleep") is not None:
+                for key, metric in (
+                    ("totalSleep", "sleep_hours"),
+                    ("deep", "sleep_deep_hours"),
+                    ("rem", "sleep_rem_hours"),
+                    ("core", "sleep_core_hours"),
+                    ("inBed", "sleep_in_bed_hours"),
+                    ("awake", "sleep_awake_hours"),
+                ):
+                    if p.get(key) is not None:
+                        out.append(dict(base, metric=metric, value=p[key]))
+            else:
+                out.append(dict(base, metric=name, value=p.get("value")))
+    for w in data.get("workouts") or []:
+        if not isinstance(w, dict):
+            continue
+        dur = w.get("duration")
+        src = w.get("source")
+        if isinstance(src, dict):
+            src = src.get("name")
+        out.append(
+            {
+                "metric": "workout",
+                "value": (float(dur) / 60.0) if isinstance(dur, (int, float)) else None,
+                "value_text": w.get("name"),
+                "unit": "min",
+                "start": w.get("start"),
+                "end": w.get("end"),
+                "source": src,
+            }
+        )
+    return out
+
+
+def normalize(payload):
+    """Accept a list, a single item, {'items': [...]}, a flat map, or Health Auto Export."""
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    if isinstance(payload.get("items"), list):
+        return payload["items"]
+    hae = from_hae(payload)
+    if hae:
+        return hae
+    if "metric" in payload or "name" in payload:
+        return [payload]
+    if isinstance(payload.get("metrics"), dict):
+        return [
+            {"metric": k, "value": v, "start": payload.get("start"), "source": payload.get("source", "shortcut")}
+            for k, v in payload["metrics"].items()
+        ]
+    if payload and all(isinstance(v, (int, float, str)) and not isinstance(v, bool) for v in payload.values()):
+        # flat map: {"step_count": 8123, "resting_heart_rate": 62}
+        return [{"metric": k, "value": v, "source": "shortcut"} for k, v in payload.items()]
+    return []
 
 
 def insert_items(items):
@@ -159,12 +218,13 @@ def insert_items(items):
             metric = it.get("metric") or it.get("name")
             if not metric:
                 continue
-            value = it.get("value")
-            if value is None:
-                value = it.get("qty", it.get("Avg"))
-            num, txt = to_number(value, str(metric))
-            value_text = txt
-            value = num
+            raw_value = it.get("value")
+            if raw_value is None:
+                raw_value = it.get("qty", it.get("Avg"))
+            num, txt = to_number(raw_value, str(metric))
+            if txt is None and isinstance(raw_value, str):
+                txt = raw_value
+            value, value_text = num, txt
             start = to_epoch(it.get("start") or it.get("date") or it.get("startDate"))
             end = to_epoch(it.get("end") or it.get("endDate"))
             if end is None:
@@ -184,7 +244,7 @@ def insert_items(items):
                     start,
                     end,
                     it.get("source"),
-                    json.dumps(it, ensure_ascii=False)[:2000],
+                    json.dumps(it, ensure_ascii=False, default=str)[:4000],
                 ),
             )
             inserted += cur.rowcount
@@ -193,7 +253,7 @@ def insert_items(items):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "health-ingest/1.0"
+    server_version = "health-ingest/1.1"
 
     def log_message(self, fmt, *args):
         print("%s %s" % (time.strftime("%H:%M:%S"), fmt % args), flush=True)
@@ -219,7 +279,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/health":
             with _lock:
                 n = _conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
-            return self._send(200, {"ok": True, "samples": n})
+                nr = _conn.execute("SELECT COUNT(*) FROM raw").fetchone()[0]
+            return self._send(200, {"ok": True, "samples": n, "raw": nr})
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
         q = parse_qs(u.query)
@@ -233,13 +294,7 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "metrics": [
-                        {
-                            "metric": r[0],
-                            "count": r[1],
-                            "first": r[2],
-                            "last": r[3],
-                            "received_at": r[4],
-                        }
+                        {"metric": r[0], "count": r[1], "first": r[2], "last": r[3], "received_at": r[4]}
                         for r in rows
                     ]
                 },
@@ -273,6 +328,7 @@ class Handler(BaseHTTPRequestHandler):
                         {
                             "metric": r[0],
                             "value": r[1] if r[1] is not None else r[2],
+                            "text": r[2],
                             "unit": r[3],
                             "start": r[4],
                             "end": r[5],
@@ -280,6 +336,24 @@ class Handler(BaseHTTPRequestHandler):
                         }
                         for r in rows
                     ]
+                },
+            )
+        if u.path == "/raw":
+            since_id = int((q.get("since_id") or ["0"])[0])
+            limit = min(int((q.get("limit") or ["20"])[0]), 100)
+            with _lock:
+                rows = _conn.execute(
+                    "SELECT id, received_at, kind, body FROM raw WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    (since_id, limit),
+                ).fetchall()
+            return self._send(
+                200,
+                {
+                    "rows": [
+                        {"id": r[0], "received_at": r[1], "kind": r[2], "body": json.loads(r[3])}
+                        for r in rows
+                    ],
+                    "last_id": rows[-1][0] if rows else since_id,
                 },
             )
         if u.path == "/summary":
@@ -294,8 +368,7 @@ class Handler(BaseHTTPRequestHandler):
                 ).fetchall()
                 lasts = {}
                 for m, v, s in _conn.execute(
-                    """SELECT metric, value, start_ts FROM samples
-                       WHERE start_ts >= ? ORDER BY start_ts ASC""",
+                    "SELECT metric, value, start_ts FROM samples WHERE start_ts >= ? ORDER BY start_ts ASC",
                     (since,),
                 ).fetchall():
                     lasts[m] = {"value": v, "start": s}
@@ -333,13 +406,16 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(raw.decode("utf-8") or "null")
         except Exception as exc:
             return self._send(400, {"error": "invalid json", "detail": str(exc)[:200]})
+        kind = self.headers.get("automation-name") or "unknown"
+        with _lock:
+            _conn.execute(
+                "INSERT INTO raw (received_at, kind, body) VALUES (?,?,?)",
+                (time.time(), kind, json.dumps(payload, ensure_ascii=False)),
+            )
+            _conn.commit()
         items = normalize(payload)
-        if not items:
-            return self._send(400, {"error": "no samples found in payload"})
         inserted = insert_items(items)
-        return self._send(
-            200, {"ok": True, "received": len(items), "inserted": inserted}
-        )
+        return self._send(200, {"ok": True, "received": len(items), "inserted": inserted, "kind": kind})
 
 
 if __name__ == "__main__":
