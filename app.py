@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""health-ingest: minimal self-hosted endpoint that receives health samples
+from iOS Shortcuts (POST /ingest, Bearer token) and serves them back for
+Hermes (GET /samples, /summary, /metrics). Standard library only."""
+
+import hmac
+import json
+import os
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+TOKEN = os.environ.get("HEALTH_INGEST_TOKEN", "")
+PORT = int(os.environ.get("PORT", "8790"))
+DB_PATH = os.environ.get("DB_PATH", "/data/health.db")
+MAX_BODY = 8 * 1024 * 1024
+
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+_lock = threading.Lock()
+_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+_conn.execute(
+    """CREATE TABLE IF NOT EXISTS samples (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        received_at REAL NOT NULL,
+        metric TEXT NOT NULL,
+        value REAL,
+        value_text TEXT,
+        unit TEXT,
+        start_ts REAL,
+        end_ts REAL,
+        source TEXT,
+        meta TEXT
+    )"""
+)
+_conn.execute(
+    """CREATE UNIQUE INDEX IF NOT EXISTS ux_samples
+       ON samples (metric, start_ts, end_ts, value, source)"""
+)
+_conn.commit()
+
+
+def to_epoch(value):
+    """Accept ISO-8601 (with offset or Z), epoch seconds/ms, or a numeric string."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v / 1000.0 if v > 1e11 else v
+    s = str(value).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        try:
+            v = float(s)
+            return v / 1000.0 if v > 1e11 else v
+        except ValueError:
+            return None
+
+
+def normalize(payload):
+    """Accept a list, a single item, {'items': [...]}, or Health Auto Export v2."""
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    if isinstance(payload.get("items"), list):
+        return payload["items"]
+    data = payload.get("data")
+    if isinstance(data, dict) and isinstance(data.get("metrics"), list):
+        out = []
+        for m in data["metrics"]:
+            name = m.get("name") or m.get("metric")
+            unit = m.get("units") or m.get("unit")
+            for p in m.get("data") or []:
+                out.append(
+                    {
+                        "metric": name,
+                        "value": p.get("qty", p.get("Avg", p.get("value"))),
+                        "unit": unit,
+                        "start": p.get("date") or p.get("start"),
+                        "end": p.get("end") or p.get("date"),
+                        "source": p.get("source", "Health Auto Export"),
+                    }
+                )
+        if out:
+            return out
+    if "metric" in payload or "name" in payload:
+        return [payload]
+    return []
+
+
+def insert_items(items):
+    now = time.time()
+    inserted = 0
+    with _lock:
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            metric = it.get("metric") or it.get("name")
+            if not metric:
+                continue
+            value = it.get("value")
+            if value is None:
+                value = it.get("qty", it.get("Avg"))
+            value_text = None
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value_text = None if value is None else str(value)
+                value = None
+            start = to_epoch(it.get("start") or it.get("date") or it.get("startDate"))
+            end = to_epoch(it.get("end") or it.get("endDate"))
+            if end is None:
+                end = start
+            if start is None:
+                start = end if end is not None else now
+            cur = _conn.execute(
+                """INSERT OR IGNORE INTO samples
+                   (received_at, metric, value, value_text, unit, start_ts, end_ts, source, meta)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    now,
+                    str(metric),
+                    value,
+                    value_text,
+                    it.get("unit") or it.get("units"),
+                    start,
+                    end,
+                    it.get("source"),
+                    json.dumps(it, ensure_ascii=False)[:2000],
+                ),
+            )
+            inserted += cur.rowcount
+        _conn.commit()
+    return inserted
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "health-ingest/1.0"
+
+    def log_message(self, fmt, *args):
+        print("%s %s" % (time.strftime("%H:%M:%S"), fmt % args), flush=True)
+
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self):
+        if not TOKEN:
+            return False
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(auth[7:].strip(), TOKEN)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path == "/health":
+            with _lock:
+                n = _conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+            return self._send(200, {"ok": True, "samples": n})
+        if not self._authorized():
+            return self._send(401, {"error": "unauthorized"})
+        q = parse_qs(u.query)
+        if u.path == "/metrics":
+            with _lock:
+                rows = _conn.execute(
+                    """SELECT metric, COUNT(*), MIN(start_ts), MAX(start_ts), MAX(received_at)
+                       FROM samples GROUP BY metric ORDER BY metric"""
+                ).fetchall()
+            return self._send(
+                200,
+                {
+                    "metrics": [
+                        {
+                            "metric": r[0],
+                            "count": r[1],
+                            "first": r[2],
+                            "last": r[3],
+                            "received_at": r[4],
+                        }
+                        for r in rows
+                    ]
+                },
+            )
+        if u.path == "/samples":
+            metric = (q.get("metric") or [None])[0]
+            since = to_epoch((q.get("since") or [None])[0])
+            until = to_epoch((q.get("until") or [None])[0])
+            if since is None and not q.get("since"):
+                since = time.time() - 7 * 86400
+            limit = min(int((q.get("limit") or ["1000"])[0]), 5000)
+            sql = "SELECT metric, value, value_text, unit, start_ts, end_ts, source FROM samples WHERE 1=1"
+            args = []
+            if metric:
+                sql += " AND metric = ?"
+                args.append(metric)
+            if since is not None:
+                sql += " AND start_ts >= ?"
+                args.append(since)
+            if until is not None:
+                sql += " AND start_ts <= ?"
+                args.append(until)
+            sql += " ORDER BY start_ts ASC LIMIT ?"
+            args.append(limit)
+            with _lock:
+                rows = _conn.execute(sql, args).fetchall()
+            return self._send(
+                200,
+                {
+                    "samples": [
+                        {
+                            "metric": r[0],
+                            "value": r[1] if r[1] is not None else r[2],
+                            "unit": r[3],
+                            "start": r[4],
+                            "end": r[5],
+                            "source": r[6],
+                        }
+                        for r in rows
+                    ]
+                },
+            )
+        if u.path == "/summary":
+            days = float((q.get("days") or ["7"])[0])
+            since = time.time() - days * 86400
+            with _lock:
+                rows = _conn.execute(
+                    """SELECT metric, COUNT(*), AVG(value), SUM(value), MIN(value), MAX(value)
+                       FROM samples WHERE start_ts >= ? AND value IS NOT NULL
+                       GROUP BY metric ORDER BY metric""",
+                    (since,),
+                ).fetchall()
+                lasts = {}
+                for m, v, s in _conn.execute(
+                    """SELECT metric, value, start_ts FROM samples
+                       WHERE start_ts >= ? ORDER BY start_ts ASC""",
+                    (since,),
+                ).fetchall():
+                    lasts[m] = {"value": v, "start": s}
+            return self._send(
+                200,
+                {
+                    "since": since,
+                    "summary": [
+                        {
+                            "metric": r[0],
+                            "n": r[1],
+                            "avg": r[2],
+                            "sum": r[3],
+                            "min": r[4],
+                            "max": r[5],
+                            "last": lasts.get(r[0]),
+                        }
+                        for r in rows
+                    ],
+                },
+            )
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path != "/ingest":
+            return self._send(404, {"error": "not found"})
+        if not self._authorized():
+            return self._send(401, {"error": "unauthorized"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            return self._send(413, {"error": "payload too large"})
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8") or "null")
+        except Exception as exc:
+            return self._send(400, {"error": "invalid json", "detail": str(exc)[:200]})
+        items = normalize(payload)
+        if not items:
+            return self._send(400, {"error": "no samples found in payload"})
+        inserted = insert_items(items)
+        return self._send(
+            200, {"ok": True, "received": len(items), "inserted": inserted}
+        )
+
+
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("HEALTH_INGEST_TOKEN is required")
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print("health-ingest listening on 0.0.0.0:%d" % PORT, flush=True)
+    srv.serve_forever()
